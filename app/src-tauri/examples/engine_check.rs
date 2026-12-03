@@ -1,6 +1,7 @@
 //! Headless check of the download engine (no window).
 //! Usage: cargo run --release --example engine_check -- <url> <out_dir> <connections> [pause_after_ms]
 //! Prints: DONE <seconds> <file path>   or   FAILED <error>
+//! FASTDL_GIVE_UP_SECS=<n> shortens how long it keeps retrying while the network is down.
 
 use fastdl_lib::engine::{Emit, Engine};
 use std::sync::mpsc;
@@ -15,6 +16,9 @@ fn main() {
     let emit: Emit = Box::new(move |ev, v| { if ev == "item" { let _ = tx.send(v); } });
     let data = std::path::Path::new(&out).join(".state");
     let engine = Engine::new(emit, data, out.clone());
+    if let Some(secs) = std::env::var("FASTDL_GIVE_UP_SECS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        engine.set_net_give_up(Duration::from_secs(secs));
+    }
     let mut s: fastdl_lib::engine::Settings = serde_json::from_value(serde_json::to_value(engine.state()).unwrap()["settings"].clone()).unwrap();
     s.connections = conns;
     s.dir = out;

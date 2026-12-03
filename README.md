@@ -11,7 +11,8 @@ fastdl splits each file into pieces and downloads them over several connections 
 - **Multi-connection downloads.** Files are split into pieces that download in parallel. When one piece finishes early, fastdl splits the biggest remaining piece so every connection stays busy until the end.
 - **Pause and resume**, even after closing the app (if the server supports it).
 - **Browser extension** for Chrome, Edge, Brave and Opera. Click a download in your browser and a small **New download** window asks where to save it, while fastdl itself stays in the background. Tick **Don't ask again** (or turn off **Ask before starting downloads** in Settings) and downloads start silently, with no window at all. If fastdl isn't running, the browser downloads normally.
-- **See what's next.** **In progress** lists what's downloading now, then the queue in the order it will start ("Queued · next", "#2"…), then paused downloads. **All** shows them the same way, above your finished downloads.
+- **See what's next.** **In progress** lists everything that isn't finished: what's downloading now, then the queue in the order it will start ("Queued · next", "#2"…), then paused downloads, then failed ones with their Retry button. A download leaves the list only when it completes. **All** shows them the same way, above your finished downloads.
+- **Rides out a bad network.** When Wi-Fi drops or the router restarts, downloads show **Reconnecting…** and carry on by themselves once the network is back, for up to 5 minutes, and then return to full speed.
 - **Mini view.** A small always-on-top bar with your active downloads (`Ctrl+M`).
 - **Clean up in one go.** Select downloads with click, `Ctrl`+click or `Shift`+click, or press `Ctrl+A` for all of them, then `Del` to remove them. Double-click a finished download to open it.
 - **No double windows.** When fastdl takes a download, the browser's own "Save as" window never appears, even in browsers that ask where to save every file.
@@ -27,6 +28,7 @@ Many servers limit how many connections one person may open, and some temporaril
 - Opens 4 connections at once (browsers use up to 6 per site), then adds the rest one at a time.
 - Stops adding connections as soon as a server refuses one, and closes the extras.
 - Respects `Retry-After` when a server asks it to wait.
+- While the network is down or a server is busy, only one connection per download keeps trying, every few seconds.
 - Identifies itself honestly as `fastdl/<version>` instead of pretending to be a browser.
 
 ## Speed
@@ -122,7 +124,7 @@ The UI in `app/ui/` is plain HTML, CSS and JS with no framework. Opening `app/ui
 ```sh
 cd app/src-tauri && cargo test --lib   # unit tests: engine, extension endpoint and pairing, portable mode, profile clean-up
 node test/ui-test.js                   # the list order, queue places and status bar of the UI
-node test/engine-test.js               # builds the Rust engine and tests it against a throttled, flaky local server
+node test/engine-test.js               # builds the Rust engine and tests it against a throttled, flaky local server (network outages, busy servers; ~4 min)
 node test/extension-test.js            # the extension's code against the app's real endpoint: pairing, signing (close fastdl first)
 node test/pack-extension-test.js       # the .zip/.crx packer (also checks it against Chrome's own packer, if Chrome is installed)
 node test/test.js                      # tests the original Node.js prototype (fastdl.js)

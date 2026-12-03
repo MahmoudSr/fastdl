@@ -89,12 +89,14 @@ function renderProgress(it) {
   r.fill.style.transform = `scaleX(${pct / 100})`;
   r.bar.setAttribute('aria-valuenow', pct.toFixed(0));
   const live = it.status === 'downloading';
-  r.st.textContent = live && it.size ? `${pct.toFixed(pct < 10 ? 1 : 0)}%`
+  // The network dropped: the engine keeps trying (for up to 5 minutes) instead of failing.
+  const waiting = live && it.reconnecting;
+  r.st.textContent = waiting ? 'Reconnecting…' : live && it.size ? `${pct.toFixed(pct < 10 ? 1 : 0)}%`
     : it.status === 'queued' && queuePos.has(it.id) ? queueText(queuePos.get(it.id)) : STATUS_TEXT[it.status];
   if (it.status === 'completed') r.sz.textContent = fmtBytes(it.size ?? it.done);
   else r.sz.textContent = `${fmtBytes(it.done)} of ${it.size ? fmtBytes(it.size) : 'unknown size'}`;
-  r.sp.textContent = live ? `${fmtBytes(it.speed || 0)}/s` : '';
-  r.eta.textContent = live && it.size && it.speed ? fmtEta((it.size - it.done) / it.speed) : '';
+  r.sp.textContent = live && !waiting ? `${fmtBytes(it.speed || 0)}/s` : '';
+  r.eta.textContent = live && !waiting && it.size && it.speed ? fmtEta((it.size - it.done) / it.speed) : '';
   r.cn.textContent = live && it.conns ? `${it.conns} conn${it.conns > 1 ? 's' : ''}` : '';
   if (it.status === 'failed' && it.error) { r.eta.textContent = it.error; r.eta.className = 'eta err'; r.eta.title = it.error; }
   else if (r.eta.className !== 'eta') { r.eta.className = 'eta'; r.eta.title = ''; }
@@ -443,7 +445,8 @@ function renderMini() {
     if (!it) continue;
     const pct = it.size ? Math.min(100, (it.done / it.size) * 100) : 0;
     row.querySelector('.fill').style.transform = `scaleX(${pct / 100})`;
-    row.querySelector('.pct').textContent = it.status === 'queued' ? 'Queued' : it.size ? `${pct.toFixed(0)}%` : fmtBytes(it.done);
+    row.querySelector('.pct').textContent = it.status === 'queued' ? 'Queued' : it.reconnecting ? 'Reconnecting…'
+      : it.size ? `${pct.toFixed(0)}%` : fmtBytes(it.done);
   }
   let total = 0;
   for (const it of items.values()) if (it.status === 'downloading') total += it.speed || 0;
@@ -512,7 +515,7 @@ api.listen('progress', list => {
   for (const p of list) {
     const it = items.get(p.id);
     if (!it) continue;
-    it.done = p.done; it.speed = p.speed; it.conns = p.conns;
+    it.done = p.done; it.speed = p.speed; it.conns = p.conns; it.reconnecting = p.reconnecting;
     renderProgress(it);
   }
   renderStatusBar();
@@ -522,7 +525,7 @@ api.listen('item', it => {
   const prev = items.get(it.id);
   const merged = { ...prev, ...it };
   if (it.status === 'pending') { items.set(it.id, merged); return; } // asked about in its own window
-  if (it.status !== 'downloading') { merged.speed = 0; merged.conns = 0; }
+  if (it.status !== 'downloading') { merged.speed = 0; merged.conns = 0; merged.reconnecting = false; }
   items.set(it.id, merged);
   if (prev && prev.status !== 'completed' && it.status === 'completed') toast(`Finished: ${it.name}`);
   renderRow(merged);

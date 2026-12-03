@@ -24,10 +24,11 @@ function fmtBytes(n) {
 
 // ---------- Order of the list ----------
 // Unfinished downloads come first, in the order things will happen: what's downloading now,
-// then the queue in the order it will start, then paused ones. Below them, finished and failed
-// downloads, newest first. The engine starts queued downloads oldest first (lowest id), so the
-// list shows exactly what comes next.
-const IN_PROGRESS = ['downloading', 'queued', 'paused'];
+// then the queue in the order it will start, then paused ones, then failed ones (they still need
+// you: Retry, or Remove). Below them, finished downloads, newest first. The engine starts queued
+// downloads oldest first (lowest id), so the list shows exactly what comes next.
+// A download leaves "In progress" only when it completes (or you remove it).
+const IN_PROGRESS = ['downloading', 'queued', 'paused', 'failed'];
 const isInProgress = it => IN_PROGRESS.includes(it.status);
 
 function compareForList(a, b) {
@@ -48,10 +49,10 @@ function queuePositions(items) {
 
 const queueText = pos => (pos === 1 ? 'Queued · next' : `Queued · #${pos}`);
 
-/** "1 downloading · 99 queued · 2 paused" (parts that are 0 are left out). */
+/** "1 downloading · 99 queued · 2 paused · 1 failed" (parts that are 0 are left out). */
 function progressSummary(items) {
   const n = s => items.filter(i => i.status === s).length;
-  const parts = [[n('downloading'), 'downloading'], [n('queued'), 'queued'], [n('paused'), 'paused']];
+  const parts = [[n('downloading'), 'downloading'], [n('queued'), 'queued'], [n('paused'), 'paused'], [n('failed'), 'failed']];
   return parts.filter(([c]) => c).map(([c, w]) => `${c} ${w}`).join(' · ') || 'Nothing downloading';
 }
 

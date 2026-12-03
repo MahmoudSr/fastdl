@@ -17,6 +17,16 @@ use tokio_util::sync::CancellationToken;
 const MIN_SPLIT: u64 = 512 * 1024; // never split into pieces smaller than this
 const MAX_RETRIES: u32 = 10;
 const STALL: Duration = Duration::from_secs(20);
+// When the network drops (Wi-Fi reconnecting, router restarting), keep trying this long before
+// marking the download failed. Counted from the last moment any data got through.
+const NET_GIVE_UP: Duration = Duration::from_secs(5 * 60);
+// A connection dropped by a network error comes back once data has flowed again for this long.
+// Each time a returning connection is dropped straight away, the wait doubles (up to READD_MAX):
+// some servers cut extra connections instead of refusing them.
+const READD_AFTER: Duration = Duration::from_secs(3);
+const READD_MAX: Duration = Duration::from_secs(60);
+// "Reconnecting" is only shown once nothing has got through for this long (no flicker).
+const RECONNECTING_AFTER_MS: u64 = 2000;
 // Connections 1-4 open at once (browsers open up to 6 per site, so this looks normal);
 // the rest are added one by one, and adding stops as soon as the server pushes back.
 const BURST: usize = 4;
@@ -119,7 +129,7 @@ impl ItemDto {
 }
 
 #[derive(Serialize, Clone)]
-struct Progress { id: u64, done: u64, speed: f64, conns: usize }
+struct Progress { id: u64, done: u64, speed: f64, conns: usize, reconnecting: bool }
 
 #[derive(Serialize)]
 pub struct StateDto { items: Vec<ItemDto>, settings: Settings }
@@ -138,6 +148,8 @@ struct Job {
     fatal: Mutex<Option<String>>,
     samples: Mutex<VecDeque<(Instant, u64)>>,
     part: Mutex<Option<PathBuf>>,
+    /// When a network error last left nothing getting through (now_ms), or 0 while data flows.
+    offline_since: AtomicU64,
 }
 
 impl Job {
@@ -151,7 +163,15 @@ impl Job {
             fatal: Mutex::new(None),
             samples: Mutex::new(VecDeque::new()),
             part: Mutex::new(None),
+            offline_since: AtomicU64::new(0),
         }
+    }
+    /// A network error: start the outage clock unless it's already running.
+    fn net_error(&self) { let _ = self.offline_since.compare_exchange(0, now_ms(), Relaxed, Relaxed); }
+    /// Data arrived: the network works.
+    fn online(&self) { self.offline_since.store(0, Relaxed); }
+    fn offline_for(&self) -> Duration {
+        match self.offline_since.load(Relaxed) { 0 => Duration::ZERO, t => Duration::from_millis(now_ms().saturating_sub(t)) }
     }
     fn active_conns(&self) -> usize { self.segs.lock().unwrap().iter().filter(|s| s.active).count() }
     fn seg_snapshot(&self) -> Vec<SegRec> {
@@ -199,6 +219,8 @@ pub struct Engine {
     limiter: Arc<Limiter>,
     inner: Mutex<Inner>,
     data_file: PathBuf,
+    /// How long to keep retrying while the network is down (NET_GIVE_UP; shorter in tests).
+    give_up_ms: AtomicU64,
 }
 
 fn clamp_settings(s: Settings) -> Settings {
@@ -328,10 +350,10 @@ fn mark_from_internet(path: &Path, url: &str) {
     let _ = (path, url);
 }
 
-async fn probe(client: &reqwest::Client, url: &str, headers: &reqwest::header::HeaderMap) -> Result<ProbeInfo, String> {
-    let resp = client.get(url).headers(headers.clone()).header("Range", "bytes=0-0").send().await.map_err(err_str)?;
+async fn probe(client: &reqwest::Client, url: &str, headers: &reqwest::header::HeaderMap) -> Result<ProbeInfo, FetchError> {
+    let resp = client.get(url).headers(headers.clone()).header("Range", "bytes=0-0").send().await.map_err(FetchError::from_send)?;
     let st = resp.status();
-    if !st.is_success() { return Err(format!("Server replied HTTP {}", st.as_u16())); }
+    if !st.is_success() { return Err(FetchError::from_status(st.as_u16(), resp.headers())); }
     let h = resp.headers();
     let (mut size, mut ranges) = (None, false);
     if st.as_u16() == 206 {
@@ -366,6 +388,33 @@ fn err_str(e: reqwest::Error) -> String {
     msg
 }
 
+/// How long to wait before the n-th retry after a network error: 1, 2, 4, then every 5 s.
+/// Short, so a download notices quickly when the network is back; while it's down only one
+/// connection per download keeps trying.
+fn net_backoff(n: u32) -> Duration { Duration::from_millis((1000u64 << n.min(3)).min(5_000)) }
+
+/// Why the download stopped after the network was down too long.
+fn gave_up_msg(msg: &str, after: Duration) -> String {
+    let s = after.as_secs();
+    let t = if s < 120 { format!("{s} seconds") } else { format!("{} minutes", s.div_ceil(60)) };
+    format!("No connection for {t}, gave up. Press Retry to try again. ({msg})")
+}
+
+/// After a failed request outside the segment workers (the first request, or a download from a
+/// server that can't resume): Ok once it's time to try again, Err with the reason to fail with.
+/// Only network errors and a busy server are retried, until nothing has got through for `give_up`.
+async fn retry_wait(job: &Job, err: FetchError, tries: &mut u32, give_up: Duration) -> Result<(), String> {
+    if !matches!(err.kind, Kind::Net | Kind::Busy) { return Err(err.msg); }
+    job.net_error();
+    if job.offline_for() >= give_up { return Err(gave_up_msg(&err.msg, give_up)); }
+    let wait = err.retry_after.unwrap_or_else(|| net_backoff(*tries));
+    *tries += 1;
+    tokio::select! {
+        _ = tokio::time::sleep(wait) => Ok(()),
+        _ = job.cancel.cancelled() => Err("paused".into()),
+    }
+}
+
 impl Engine {
     pub fn new(emit: Emit, data_dir: PathBuf, default_dir: String) -> Arc<Self> {
         let _ = std::fs::create_dir_all(&data_dir);
@@ -392,6 +441,7 @@ impl Engine {
             limiter: Arc::new(Limiter { rate: AtomicU64::new(settings.speed_limit_kbps.saturating_mul(1024)), st: Mutex::new((Instant::now(), 0.0)) }),
             inner: Mutex::new(Inner { items: items.into_iter().map(|rec| Item { rec, job: None }).collect(), settings, next_id }),
             data_file,
+            give_up_ms: AtomicU64::new(NET_GIVE_UP.as_millis() as u64),
         });
         let e = engine.clone();
         tauri::async_runtime::spawn(async move { e.ticker().await });
@@ -407,6 +457,7 @@ impl Engine {
                 let inner = self.inner.lock().unwrap();
                 inner.items.iter().filter_map(|it| it.job.as_ref().map(|j| Progress {
                     id: it.rec.id, done: j.received.load(Relaxed), speed: j.speed(), conns: j.active_conns(),
+                    reconnecting: j.offline_for() >= Duration::from_millis(RECONNECTING_AFTER_MS),
                 })).collect()
             };
             if !progress.is_empty() {
@@ -441,6 +492,11 @@ impl Engine {
     fn emit_item(&self, r: &Record) { self.send("item", &dto(r)); }
 
     pub fn settings(&self) -> Settings { self.inner.lock().unwrap().settings.clone() }
+
+    /// How long a download keeps retrying while the network is down. Only tests change it.
+    #[doc(hidden)]
+    pub fn set_net_give_up(&self, d: Duration) { self.give_up_ms.store(d.as_millis() as u64, Relaxed); }
+    fn give_up(&self) -> Duration { Duration::from_millis(self.give_up_ms.load(Relaxed)) }
 
     /// Save everything now, e.g. right before quitting, so downloads resume where they stopped.
     pub fn flush(&self) { self.save(); }
@@ -498,7 +554,7 @@ impl Engine {
                     it.rec.probed = true;
                     it.rec.error = None;
                 }
-                Err(err) => it.rec.error = Some(err),
+                Err(err) => it.rec.error = Some(err.msg),
             }
             e.emit_item(&it.rec);
         });
@@ -710,9 +766,16 @@ impl Engine {
             (r.url.clone(), PathBuf::from(&r.dir), r.probed, header_map(&r.headers))
         };
         if !probed {
-            let p = tokio::select! {
-                p = probe(&self.client, &url, &headers) => p?,
-                _ = job.cancel.cancelled() => return Err("paused".into()),
+            let mut tries = 0;
+            let p = loop {
+                let res = tokio::select! {
+                    p = probe(&self.client, &url, &headers) => p,
+                    _ = job.cancel.cancelled() => return Err("paused".into()),
+                };
+                match res {
+                    Ok(p) => { job.online(); break p; }
+                    Err(e) => retry_wait(job, e, &mut tries, self.give_up()).await?,
+                }
             };
             std::fs::create_dir_all(&dir).map_err(|e| format!("Can't create folder: {e}"))?;
             let mut inner = self.inner.lock().unwrap();
@@ -741,32 +804,56 @@ impl Engine {
         result
     }
 
+    /// A server without range support: can't resume, so every attempt starts from zero.
+    /// Network errors are retried (from the start) until nothing has got through for the give-up time.
     async fn single(&self, url: &str, headers: &reqwest::header::HeaderMap, part: &Path, size: Option<u64>, job: &Arc<Job>) -> Result<(), String> {
-        // No range support: can't resume, so always start from zero.
+        let (mut tries, mut restarts) = (0, 0);
+        loop {
+            match self.single_once(url, headers, part, size, job).await {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    if job.received.load(Relaxed) > 0 {
+                        // That attempt got data through, so this is a new outage: the backoff starts over.
+                        // But a server that always cuts off part way would loop forever: limit restarts.
+                        tries = 0;
+                        restarts += 1;
+                        if restarts > MAX_RETRIES { return Err(format!("{} (tried {restarts} times)", e.msg)); }
+                    }
+                    retry_wait(job, e, &mut tries, self.give_up()).await?
+                }
+            }
+        }
+    }
+
+    async fn single_once(&self, url: &str, headers: &reqwest::header::HeaderMap, part: &Path, size: Option<u64>, job: &Arc<Job>) -> Result<(), FetchError> {
         job.received.store(0, Relaxed);
-        let file = File::create(part).map_err(|e| format!("Can't write file: {e}"))?;
-        let resp = self.client.get(url).headers(headers.clone()).send().await.map_err(err_str)?;
-        if !resp.status().is_success() { return Err(format!("Server replied HTTP {}", resp.status().as_u16())); }
+        let file = File::create(part).map_err(|e| FetchError::fatal(format!("Can't write file: {e}")))?;
+        let resp = tokio::select! {
+            r = self.client.get(url).headers(headers.clone()).send() => r.map_err(FetchError::from_send)?,
+            _ = job.cancel.cancelled() => return Err(FetchError::fatal("paused")),
+        };
+        if !resp.status().is_success() { return Err(FetchError::from_status(resp.status().as_u16(), resp.headers())); }
         let mut stream = resp.bytes_stream();
         let mut off = 0u64;
         loop {
             let chunk = tokio::select! {
-                c = tokio::time::timeout(STALL, stream.next()) => c.map_err(|_| "Connection stalled".to_string())?,
-                _ = job.cancel.cancelled() => return Err("paused".into()),
+                c = tokio::time::timeout(STALL, stream.next()) => c.map_err(|_| FetchError::net("Connection stalled"))?,
+                _ = job.cancel.cancelled() => return Err(FetchError::fatal("paused")),
             };
             match chunk {
                 None => break,
-                Some(Err(e)) => return Err(err_str(e)),
+                Some(Err(e)) => return Err(FetchError::net(err_str(e))),
                 Some(Ok(b)) => {
                     self.limiter.take(b.len()).await;
-                    write_at(&file, &b, off).map_err(|e| format!("Write failed: {e}"))?;
+                    write_at(&file, &b, off).map_err(|e| FetchError::fatal(format!("Write failed: {e}")))?;
                     off += b.len() as u64;
                     job.received.store(off, Relaxed);
+                    job.online();
                 }
             }
         }
         match size {
-            Some(s) if off != s => Err(format!("Download ended early ({off} of {s} bytes). Try again.")),
+            Some(s) if off != s => Err(FetchError::net(format!("Download ended early ({off} of {s} bytes)"))),
             _ => Ok(()),
         }
     }
@@ -798,30 +885,39 @@ impl Engine {
         }
         let file = Arc::new(file);
         let validator = validator.and_then(|v| reqwest::header::HeaderValue::from_str(v).ok());
-        let refused = Arc::new(AtomicBool::new(false));
         let mut want = conns as usize;
+        let give_up = self.give_up();
         loop {
-            let mut handles = Vec::new();
-            for i in 0..want {
-                if refused.load(Relaxed) || job.cancel.is_cancelled() { break; }
+            let pool = Arc::new(Pool::new());
+            let mut set = tokio::task::JoinSet::new();
+            let spawn = |set: &mut tokio::task::JoinSet<()>, readded: bool| {
                 job.live.fetch_add(1, Relaxed);
-                let w = Worker {
+                set.spawn(Worker {
                     client: self.client.clone(), url: url.to_string(), headers: headers.clone(), validator: validator.clone(), size,
-                    file: file.clone(), job: job.clone(), refused: refused.clone(), limiter: self.limiter.clone(),
-                };
-                handles.push(tokio::spawn(w.run()));
+                    file: file.clone(), job: job.clone(), pool: pool.clone(), limiter: self.limiter.clone(), readded, give_up,
+                }.run());
+            };
+            for i in 0..want {
+                if pool.refused.load(Relaxed) || job.cancel.is_cancelled() { break; }
+                spawn(&mut set, false);
                 if i + 1 >= BURST && i + 1 < want {
                     tokio::select! { _ = tokio::time::sleep(RAMP) => {}, _ = job.cancel.cancelled() => {} }
                 }
             }
-            let spawned = !handles.is_empty();
-            for h in handles { let _ = h.await; }
+            let spawned = !set.is_empty();
+            // Wait for the connections to finish. Meanwhile, bring back connections that a network
+            // error took away, one at a time, once data flows again.
+            loop {
+                tokio::select! {
+                    r = set.join_next() => if r.is_none() { break },
+                    _ = tokio::time::sleep(RAMP) => if pool.may_add(job, want) { spawn(&mut set, true) },
+                }
+            }
             if job.cancel.is_cancelled() { file.sync_all().ok(); return Err("paused".into()); }
             if let Some(e) = job.fatal.lock().unwrap().clone() { file.sync_all().ok(); return Err(e); }
             if job.segs.lock().unwrap().iter().all(|s| s.wpos > s.end) { break; }
             // Rare: pieces left over after connections retired. Finish them with one connection.
             want = 1;
-            refused.store(false, Relaxed);
             if !spawned { tokio::time::sleep(Duration::from_millis(500)).await; }
         }
         file.sync_all().ok();
@@ -829,12 +925,74 @@ impl Engine {
     }
 }
 
-/// Why a range request failed.
-struct FetchError { msg: String, retry_after: Option<Duration>, fatal: bool }
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    /// Nothing usable came back: no connection, reset, timeout, stall.
+    /// Retried until the network has been down for the give-up time.
+    Net,
+    /// The server is temporarily unavailable (HTTP 408, 429, 5xx). Retried for the same time as
+    /// network errors, but on one connection only: no more connections are added.
+    Busy,
+    /// The server answered but pushed back on this connection (a range request refused,
+    /// the wrong part, an empty body). Fewer connections, and at most MAX_RETRIES tries.
+    Server,
+    /// Retrying won't help (HTTP 403/404, the file changed, the disk is full).
+    Fatal,
+}
+
+/// Why a request failed.
+struct FetchError { msg: String, retry_after: Option<Duration>, kind: Kind }
 
 impl FetchError {
-    fn retry(msg: impl Into<String>) -> Self { FetchError { msg: msg.into(), retry_after: None, fatal: false } }
-    fn changed() -> Self { FetchError { msg: FILE_CHANGED.into(), retry_after: None, fatal: true } }
+    fn net(msg: impl Into<String>) -> Self { FetchError { msg: msg.into(), retry_after: None, kind: Kind::Net } }
+    fn server(msg: impl Into<String>) -> Self { FetchError { msg: msg.into(), retry_after: None, kind: Kind::Server } }
+    fn fatal(msg: impl Into<String>) -> Self { FetchError { msg: msg.into(), retry_after: None, kind: Kind::Fatal } }
+    fn changed() -> Self { FetchError::fatal(FILE_CHANGED) }
+    /// The request never got an answer.
+    fn from_send(e: reqwest::Error) -> Self {
+        // A bad URL or a redirect loop won't fix itself; everything else is the network.
+        let kind = if e.is_builder() || e.is_redirect() { Kind::Fatal } else { Kind::Net };
+        FetchError { msg: err_str(e), retry_after: None, kind }
+    }
+    /// The server answered the first request (or a plain download) with an error status.
+    fn from_status(status: u16, h: &reqwest::header::HeaderMap) -> Self {
+        let kind = if is_busy(status) { Kind::Busy } else { Kind::Fatal };
+        FetchError { msg: format!("Server replied HTTP {status}"), retry_after: retry_after(h), kind }
+    }
+}
+
+/// "Try again later" statuses.
+fn is_busy(status: u16) -> bool { matches!(status, 408 | 429 | 500 | 502 | 503 | 504) }
+
+/// A Retry-After header in seconds (capped at a minute).
+fn retry_after(h: &reqwest::header::HeaderMap) -> Option<Duration> {
+    h.get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok()).map(|s| Duration::from_secs(s.min(60)))
+}
+
+/// Shared by one download's connections: decides whether connections may be added.
+struct Pool {
+    /// The server refused a connection: add no more.
+    refused: AtomicBool,
+    /// When a network error last took a connection away (now_ms), 0 = never.
+    last_net_err: AtomicU64,
+    /// How long data must flow after that before a connection is added back (ms).
+    readd_wait_ms: AtomicU64,
+}
+
+impl Pool {
+    fn new() -> Self {
+        Pool { refused: AtomicBool::new(false), last_net_err: AtomicU64::new(0), readd_wait_ms: AtomicU64::new(READD_AFTER.as_millis() as u64) }
+    }
+
+    /// True when a connection lost to a network error can come back: data is flowing again,
+    /// for long enough, the server never refused one, and there's work it could take.
+    fn may_add(&self, job: &Job, want: usize) -> bool {
+        let last = self.last_net_err.load(Relaxed);
+        if last == 0 || self.refused.load(Relaxed) || job.cancel.is_cancelled() || job.fatal.lock().unwrap().is_some() { return false; }
+        if job.live.load(Relaxed) >= want || !job.offline_for().is_zero() { return false; }
+        if now_ms().saturating_sub(last) < self.readd_wait_ms.load(Relaxed) { return false; }
+        job.segs.lock().unwrap().iter().any(|s| s.pos <= s.end && (!s.active || s.end + 1 - s.pos >= 2 * MIN_SPLIT))
+    }
 }
 
 struct Worker {
@@ -845,8 +1003,11 @@ struct Worker {
     url: String,
     file: Arc<File>,
     job: Arc<Job>,
-    refused: Arc<AtomicBool>,
+    pool: Arc<Pool>,
     limiter: Arc<Limiter>,
+    /// Added back after a network error took a connection away.
+    readded: bool,
+    give_up: Duration,
 }
 
 impl Worker {
@@ -869,6 +1030,8 @@ impl Worker {
 
     async fn run(self) {
         let mut retired = false;
+        let mut got_data = false;
+        let mut net_fails = 0u32;
         while !self.job.cancel.is_cancelled() && self.job.fatal.lock().unwrap().is_none() {
             let Some(i) = self.pick() else { break };
             let res = self.fetch(i).await;
@@ -879,23 +1042,54 @@ impl Worker {
                 match &res {
                     Ok(n) if *n > 0 => s.errors = 0,
                     Ok(_) => {}
-                    Err(_) => {
+                    Err(e) => {
                         s.pos = s.wpos; // re-fetch anything not safely written
-                        s.errors += 1;
+                        // Network errors are limited by time (give_up), not by count.
+                        if e.kind == Kind::Server { s.errors += 1; }
                     }
                 }
                 s.errors
             };
             match res {
-                Ok(_) => {}
-                Err(FetchError { fatal: true, msg, .. }) => { *self.job.fatal.lock().unwrap() = Some(msg); break; }
-                Err(FetchError { msg: e, retry_after, .. }) => {
+                Ok(n) => if n > 0 { got_data = true; net_fails = 0; },
+                Err(FetchError { kind: Kind::Fatal, msg, .. }) => { *self.job.fatal.lock().unwrap() = Some(msg); break; }
+                Err(FetchError { kind: Kind::Net, msg, retry_after }) => {
                     if self.job.cancel.is_cancelled() { break; }
-                    self.refused.store(true, Relaxed);
+                    self.job.net_error();
+                    self.pool.last_net_err.store(now_ms(), Relaxed);
+                    // Added back and dropped before any data: maybe the server cuts extra
+                    // connections. Wait longer before trying that again.
+                    if self.readded && !got_data {
+                        let w = &self.pool.readd_wait_ms;
+                        w.store((w.load(Relaxed) * 2).min(READD_MAX.as_millis() as u64), Relaxed);
+                    }
+                    // While the network is down, only the last connection keeps knocking.
+                    // The others come back once data flows again (Pool::may_add).
+                    if self.job.live.fetch_update(Relaxed, Relaxed, |l| if l > 1 { Some(l - 1) } else { None }).is_ok() {
+                        retired = true;
+                        break;
+                    }
+                    if self.job.offline_for() >= self.give_up { *self.job.fatal.lock().unwrap() = Some(gave_up_msg(&msg, self.give_up)); break; }
+                    let backoff = retry_after.unwrap_or_else(|| net_backoff(net_fails));
+                    net_fails += 1;
+                    tokio::select! { _ = tokio::time::sleep(backoff) => {}, _ = self.job.cancel.cancelled() => break }
+                }
+                Err(FetchError { kind: kind @ (Kind::Server | Kind::Busy), msg: e, retry_after }) => {
+                    if self.job.cancel.is_cancelled() { break; }
+                    self.pool.refused.store(true, Relaxed);
                     // Retire this connection unless it's the last one left.
                     if self.job.live.fetch_update(Relaxed, Relaxed, |l| if l > 1 { Some(l - 1) } else { None }).is_ok() {
                         retired = true;
                         break;
+                    }
+                    if kind == Kind::Busy {
+                        // Temporarily unavailable: the last connection waits it out, like a network outage.
+                        self.job.net_error();
+                        if self.job.offline_for() >= self.give_up { *self.job.fatal.lock().unwrap() = Some(gave_up_msg(&e, self.give_up)); break; }
+                        let backoff = retry_after.unwrap_or_else(|| net_backoff(net_fails));
+                        net_fails += 1;
+                        tokio::select! { _ = tokio::time::sleep(backoff) => {}, _ = self.job.cancel.cancelled() => break }
+                        continue;
                     }
                     if errors > MAX_RETRIES { *self.job.fatal.lock().unwrap() = Some(e); break; }
                     let backoff = retry_after.unwrap_or(Duration::from_millis((500u64 << errors.min(4)).min(8000)));
@@ -912,35 +1106,34 @@ impl Worker {
         let mut req = self.client.get(&self.url).headers(self.headers.clone()).header("Range", format!("bytes={from}-{to}"));
         if let Some(v) = &self.validator { req = req.header("If-Range", v.clone()); }
         let resp = tokio::select! {
-            r = tokio::time::timeout(STALL, req.send()) => r.map_err(|_| FetchError::retry("Connection timed out"))?.map_err(|e| FetchError::retry(err_str(e)))?,
+            r = tokio::time::timeout(STALL, req.send()) => r.map_err(|_| FetchError::net("Connection timed out"))?.map_err(FetchError::from_send)?,
             _ = self.job.cancel.cancelled() => return Ok(0),
         };
         let status = resp.status().as_u16();
         if status == 200 && self.validator.is_some() { return Err(FetchError::changed()); }
         if status != 206 {
-            let ra = resp.headers().get("retry-after").and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok()).map(|s| Duration::from_secs(s.min(60)));
-            return Err(FetchError { msg: format!("Server replied HTTP {status} to a range request"), retry_after: ra, fatal: false });
+            let kind = if is_busy(status) { Kind::Busy } else { Kind::Server };
+            return Err(FetchError { msg: format!("Server replied HTTP {status} to a range request"), retry_after: retry_after(resp.headers()), kind });
         }
         // The server must send exactly the part we asked for, of the same file.
         match content_range(resp.headers()) {
             Some((_, _, total)) if total != self.size => return Err(FetchError::changed()),
             Some((a, b, _)) if a == from && b >= a && b <= to => {}
-            _ => return Err(FetchError::retry("Server sent the wrong part of the file")),
+            _ => return Err(FetchError::server("Server sent the wrong part of the file")),
         }
         let mut stream = resp.bytes_stream();
         let mut written = 0u64;
         loop {
             let chunk = tokio::select! {
-                c = tokio::time::timeout(STALL, stream.next()) => c.map_err(|_| FetchError::retry("Connection stalled"))?,
+                c = tokio::time::timeout(STALL, stream.next()) => c.map_err(|_| FetchError::net("Connection stalled"))?,
                 _ = self.job.cancel.cancelled() => return Ok(written),
             };
             let bytes = match chunk {
                 // Ending early is fine (the rest is retried), but ending with nothing is an error,
                 // so a broken server gets backoff instead of an endless request loop.
-                None if written == 0 => return Err(FetchError::retry("Server closed the connection without sending data")),
+                None if written == 0 => return Err(FetchError::server("Server closed the connection without sending data")),
                 None => return Ok(written),
-                Some(Err(e)) => return Err(FetchError::retry(err_str(e))),
+                Some(Err(e)) => return Err(FetchError::net(err_str(e))),
                 Some(Ok(b)) => b,
             };
             self.limiter.take(bytes.len()).await;
@@ -954,8 +1147,9 @@ impl Worker {
                 s.pos += n;
                 (off, n)
             };
-            write_at(&self.file, &bytes[..n as usize], off).map_err(|e| FetchError::retry(format!("Write failed: {e}")))?;
+            write_at(&self.file, &bytes[..n as usize], off).map_err(|e| FetchError::server(format!("Write failed: {e}")))?;
             self.job.received.fetch_add(n, Relaxed);
+            self.job.online();
             written += n;
             let mut segs = self.job.segs.lock().unwrap();
             let s = &mut segs[i];
@@ -968,6 +1162,37 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_temporary_problems_are_retried() {
+        let h = reqwest::header::HeaderMap::new();
+        for s in [408, 429, 500, 502, 503, 504] { assert_eq!(FetchError::from_status(s, &h).kind, Kind::Busy, "HTTP {s}"); }
+        for s in [400, 401, 403, 404, 410, 416, 501] { assert_eq!(FetchError::from_status(s, &h).kind, Kind::Fatal, "HTTP {s}"); }
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert("retry-after", "7".parse().unwrap());
+        assert_eq!(FetchError::from_status(503, &h).retry_after, Some(Duration::from_secs(7)));
+        h.insert("retry-after", "86400".parse().unwrap());
+        assert_eq!(FetchError::from_status(503, &h).retry_after, Some(Duration::from_secs(60)), "capped at a minute");
+    }
+
+    #[test]
+    fn network_retries_come_quickly_and_level_off() {
+        let waits: Vec<u64> = (0..6).map(|n| net_backoff(n).as_secs()).collect();
+        assert_eq!(waits, vec![1, 2, 4, 5, 5, 5]);
+        assert!(gave_up_msg("reset", NET_GIVE_UP).starts_with("No connection for 5 minutes, gave up."));
+        assert!(gave_up_msg("reset", Duration::from_secs(8)).starts_with("No connection for 8 seconds"));
+    }
+
+    #[test]
+    fn outage_clock_runs_from_the_first_error_until_data_arrives() {
+        let job = Job::new(0);
+        assert!(job.offline_for().is_zero());
+        job.offline_since.store(now_ms() - 5000, Relaxed);
+        job.net_error(); // a later error doesn't restart the clock
+        assert!(job.offline_for() >= Duration::from_millis(4900));
+        job.online();
+        assert!(job.offline_for().is_zero());
+    }
 
     #[test]
     fn remove_many_removes_only_those_and_saves_once() {
