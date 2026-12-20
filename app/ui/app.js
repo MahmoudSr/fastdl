@@ -12,6 +12,10 @@ let settings = null;
 let filter = { status: 'all', type: 'all', q: '' };
 let queuePos = new Map(); // id -> place in the queue (1 = next), refreshed by renderList
 
+// In the tray fastdl has no window at all, to save memory. Tell it what this window shows, so the
+// next one looks the same.
+const rememberView = () => api.invoke('set_view', { view: { filter, mini } });
+
 // ---------- Formatting ----------
 function fmtEta(s) {
   if (!isFinite(s) || s <= 0) return '';
@@ -347,18 +351,20 @@ document.addEventListener('keydown', e => {
 $('.side').addEventListener('click', e => {
   const b = e.target.closest('.nav');
   if (!b || b.id === 'open-settings') return;
-  if (b.dataset.status) {
-    filter.status = b.dataset.status;
-    document.querySelectorAll('[data-status]').forEach(n => n.classList.toggle('on', n === b));
-    $('#view-title').textContent = VIEW_TITLES[filter.status];
-  } else if (b.dataset.type) {
-    filter.type = b.dataset.type;
-    renderTypes();
-  }
+  if (b.dataset.status) filter.status = b.dataset.status;
+  else if (b.dataset.type) filter.type = b.dataset.type;
+  renderFilter();
   renderList();
+  rememberView();
 });
 
-$('#q').addEventListener('input', e => { filter.q = e.target.value.trim().toLowerCase(); renderList(); });
+function renderFilter() {
+  document.querySelectorAll('.nav[data-status]').forEach(n => n.classList.toggle('on', n.dataset.status === filter.status));
+  $('#view-title').textContent = VIEW_TITLES[filter.status];
+  renderTypes();
+}
+
+$('#q').addEventListener('input', e => { filter.q = e.target.value.trim().toLowerCase(); renderList(); rememberView(); });
 $('#clear-done').addEventListener('click', () => api.invoke('clear_completed'));
 
 // Settings dialog
@@ -460,15 +466,19 @@ let mini = false;
 let miniKey = '';
 let miniHeight = 0;
 
-async function setMini(on) {
+// What the bar and its rows need. (Not #mini itself: that always fills the window.)
+const miniContentHeight = () => $('.mini-bar').offsetHeight + $('#mini-list').offsetHeight + 2; // + its border
+
+async function setMini(on, { reposition = on } = {}) {
   mini = on;
+  rememberView();
   document.body.classList.toggle('mini-mode', on);
   $('#mini').hidden = !on;
   $('.app').hidden = on;
   miniKey = '';
   renderMini();
-  if (T) await api.invoke('set_mini', { mini: on, height: $('#mini').scrollHeight, reposition: on }).catch(e => toast(String(e)));
-  miniHeight = on ? $('#mini').scrollHeight : 0;
+  if (T) await api.invoke('set_mini', { mini: on, height: miniContentHeight(), reposition }).catch(e => toast(String(e)));
+  miniHeight = on ? miniContentHeight() : 0;
 }
 
 function renderMini() {
@@ -493,7 +503,7 @@ function renderMini() {
     }
     if (list.length > shown.length) box.insertAdjacentHTML('beforeend', `<p class="mini-more">+${list.length - shown.length} more</p>`);
     // Grow/shrink the window to fit the rows.
-    const h = $('#mini').scrollHeight;
+    const h = miniContentHeight();
     if (T && h !== miniHeight) { miniHeight = h; api.invoke('set_mini', { mini: true, height: h, reposition: false }).catch(() => {}); }
   }
   for (const row of box.querySelectorAll('.mini-row')) {
@@ -616,12 +626,21 @@ api.listen('removed', ids => {
   settings = st.settings;
   for (const it of st.items) items.set(it.id, { ...it, speed: 0, conns: 0 });
   applyTheme(settings.theme);
-  renderTypes();
+  const view = await api.invoke('get_view');
+  if (view) {
+    filter = view.filter;
+    $('#q').value = filter.q;
+  }
+  renderFilter();
   renderList();
   renderStatusBar();
+  if (view?.mini) await setMini(true, { reposition: false }); // it's already where you left it
+  rememberView();
+  await api.invoke('main_ready');
   const [ext, info] = await Promise.all([api.invoke('extension_info'), api.invoke('app_info')]);
-  if (info.storage.notice) toast(info.storage.notice, 9000);
-  if (!ext.ready) toast(`The browser extension can't connect: another program is using port ${ext.port}.`, 6000);
+  // Start-up warnings: once, not each time you open fastdl from the tray.
+  if (!view && info.storage.notice) toast(info.storage.notice, 9000);
+  if (!view && !ext.ready) toast(`The browser extension can't connect: another program is using port ${ext.port}.`, 6000);
   if (ext.prompt) showPairPrompt(ext.prompt);
 })();
 
@@ -681,6 +700,9 @@ function mockBackend() {
     set_settings: ({ settings }) => { st.settings = settings; },
     extension_info: () => ({ key: '3f9a-07c2-b1d4-8e60-5a2f-c913-7d08-e4b6', ready: true, port: 17385, prompt: null }),
     app_info: () => ({ version: '0.0.0-preview', storage: { mode: 'portable', dataDir: 'D:\\Apps\\fastdl\\data', notice: null } }),
+    get_view: () => null,
+    set_view: () => {},
+    main_ready: () => {},
     open_data_folder: () => toast('Would open the data folder'),
     answer_pairing: () => {},
     autostart_info: () => ({ available: false, enabled: false }),

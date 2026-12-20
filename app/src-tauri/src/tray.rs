@@ -1,7 +1,8 @@
 //! System tray: closing the window keeps fastdl running here (like IDM), so downloads from the
-//! browser still reach it. Click the icon to open fastdl; right-click for Open / Quit.
+//! browser still reach it. The window itself is freed (windows.rs). Click the icon to open fastdl; right-click for Open / Quit.
 
 use crate::engine::Engine;
+use crate::windows;
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -19,13 +20,13 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
-            "open" => crate::bring_to_front(app),
+            "open" => windows::show_main(app),
             "quit" => quit_app(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
-                crate::bring_to_front(tray.app_handle());
+                windows::show_main(tray.app_handle());
             }
         });
     if let Some(icon) = app.default_window_icon() { tray = tray.icon(icon.clone()); }
@@ -43,16 +44,17 @@ pub fn quit_app(app: &AppHandle) {
 /// The first time, the window asks the UI to explain where fastdl went (event "tray-hint").
 pub fn on_window_event(window: &Window, event: &WindowEvent) {
     let WindowEvent::CloseRequested { api, .. } = event else { return };
-    if window.label() != "main" { return; }
+    if !window.label().starts_with(windows::MAIN_PREFIX) { return; }
     let Some(engine) = window.try_state::<Arc<Engine>>() else { return };
     let settings = engine.settings();
     if !settings.close_to_tray {
-        engine.flush(); // closing the last window quits fastdl
+        engine.flush();
+        windows::quit_with_last_window(window.app_handle());
         return;
     }
     api.prevent_close();
     if settings.tray_hint_shown {
-        let _ = window.hide();
+        windows::park_main(window.app_handle(), window.label());
     } else {
         let _ = window.emit("tray-hint", ());
     }

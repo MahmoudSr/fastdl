@@ -138,7 +138,7 @@ fn open_data_folder(app: AppHandle, s: State<'_, Storage>) -> Result<(), String>
 
 /// Hide to the tray (after the one-time tray note in the UI).
 #[tauri::command]
-fn hide_to_tray(window: tauri::WebviewWindow) -> Result<(), String> { window.hide().map_err(|e| e.to_string()) }
+fn hide_to_tray(app: AppHandle, window: tauri::WebviewWindow) { windows::park_main(&app, window.label()) }
 
 #[tauri::command]
 fn quit_app(app: AppHandle) { tray::quit_app(&app) }
@@ -165,22 +165,22 @@ async fn pick_folder(window: tauri::WebviewWindow) -> Option<String> {
     }).await.ok().flatten()
 }
 
-/// Bring the main window forward: a pairing request came in from the browser, fastdl was
-/// opened a second time, or you clicked the tray icon. Downloads from the browser don't do
-/// this: they either start quietly or ask in their own small window.
-fn bring_to_front(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.unminimize();
-        let _ = w.show();
-        let _ = w.set_focus();
-    }
-}
+/// What the window shows (filters, mini view), kept while fastdl is in the tray without a window.
+#[tauri::command]
+fn get_view(w: State<'_, windows::MainWindow>) -> serde_json::Value { w.view.lock().unwrap().clone() }
+
+#[tauri::command]
+fn set_view(w: State<'_, windows::MainWindow>, view: serde_json::Value) { *w.view.lock().unwrap() = view; }
+
+/// The main window's page has drawn itself.
+#[tauri::command]
+fn main_ready(window: tauri::WebviewWindow) { windows::main_ready(&window) }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         // Must come first: a second launch hands over to the running fastdl and exits.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| bring_to_front(app)))
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| windows::show_main(app)))
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec![tray::START_HIDDEN_ARG]),
@@ -202,6 +202,7 @@ pub fn run() {
             if let Some(profile) = profile { storage::trim_webview_profile(&profile); }
             app.manage(storage);
             app.manage(windows::ConfirmWindow::default());
+            app.manage(windows::MainWindow::default());
             let storage = app.state::<Storage>();
 
             let downloads = app.path().download_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
@@ -211,7 +212,7 @@ pub fn run() {
             let pairing = bridge::Pairing::load(&storage.data_dir, Box::new(move |event| match event {
                 bridge::PairEvent::Ask(prompt) => {
                     let _ = handle.emit("pair-request", prompt);
-                    bring_to_front(&handle);
+                    windows::show_main(&handle); // a new window asks for the waiting request itself
                 }
                 bridge::PairEvent::Closed(ticket) => { let _ = handle.emit("pair-request-closed", ticket); }
             }));
@@ -227,22 +228,25 @@ pub fn run() {
                 if needs_answer { windows::show_confirm(&handle); }
             }));
 
-            // The main window is created here rather than from tauri.conf.json ("create": false)
-            // so that it gets the same WebView2 profile and arguments as the New download window
-            // (in portable mode, that profile is next to the exe).
-            let config = app.config().app.windows.iter().find(|w| w.label == "main").ok_or("no \"main\" window in tauri.conf.json")?;
-            let start_hidden = std::env::args().any(|a| a == tray::START_HIDDEN_ARG);
-            let window = windows::with_profile(tauri::WebviewWindowBuilder::from_config(app.handle(), config)?, &storage)
-                .visible(!start_hidden);
+            // The main window is made in code, not from tauri.conf.json ("create": false), so that it
+            // shares its WebView2 profile with the New download window. In the tray it isn't made at all.
             tray::create(app.handle())?;
-            window.build()?;
+            if !std::env::args().any(|a| a == tray::START_HIDDEN_ARG) { windows::show_main(app.handle()); }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_state, add_download, confirm_download, stop_asking, close_confirm, pause, resume, remove, remove_many, clear_completed,
             set_settings, open_file, show_in_folder, open_source, pick_folder, set_mini, extension_info, new_extension_key,
-            answer_pairing, app_info, open_data_folder, hide_to_tray, quit_app, autostart_info, set_autostart
+            answer_pairing, app_info, open_data_folder, hide_to_tray, quit_app, autostart_info, set_autostart,
+            get_view, set_view, main_ready
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running fastdl");
+        .build(tauri::generate_context!())
+        .expect("error while starting fastdl")
+        .run(|app, event| {
+            // No window left. That's normal in the tray; only Quit (which has an exit code) ends fastdl,
+            // or closing the window with "Keep running in the tray" off.
+            if let tauri::RunEvent::ExitRequested { api, code: None, .. } = event {
+                if app.state::<windows::MainWindow>().keeps_running() { api.prevent_exit(); }
+            }
+        });
 }

@@ -19,7 +19,7 @@ fastdl splits each file into pieces and downloads them over several connections 
 - **No double windows.** When fastdl takes a download, the browser's own "Save as" window never appears, even in browsers that ask where to save every file.
 - **Lives in the tray.** Closing the window keeps fastdl running next to the clock, so downloads from your browser still reach it. Click the icon to open it, right-click it to quit. It can also start when you sign in to Windows (Settings, off by default).
 - **Queue, speed limit, dark and light themes.**
-- **Small.** The installer is about 1.8 MB and the app uses about 30 MB of memory.
+- **Small.** The installer is about 1.8 MB. In the tray fastdl uses about 4 MB of memory, also while it downloads. With its window open it's about 80 MB, nearly all of it WebView2, the Windows component that draws the window; ten seconds after you close the window, that memory is free again.
 
 ## Polite by design (it won't get your IP blocked)
 
@@ -73,7 +73,7 @@ Both the `.crx` and the unpacked extension have the same fixed extension ID, so 
 | Right-click → **Download with fastdl** | The exact page |
 | File on another server (common on big sites) | Only the site's home page (the menu then says **Open source site**), unless you turn on **Remember the exact page** in the extension |
 | Page that hides itself from the file's server | Not known, unless **Remember the exact page** is on |
-| Link pasted into fastdl, or downloads added before 0.2.3 | Not known |
+| Link pasted into fastdl, or downloads added before 0.2.4 | Not known |
 
 **Remember the exact page** is off by default, because the browser has to allow the extension to see the addresses of your tabs. The extension looks only when a download starts, never at private windows, and sends the address only to fastdl on your PC.
 
@@ -146,6 +146,7 @@ node test/ui-test.js                   # the list order, queue places, status ba
 node test/engine-test.js               # builds the Rust engine and tests it against a throttled, flaky local server (network outages, busy servers; ~4 min)
 node test/extension-test.js            # the extension's code against the app's real endpoint: pairing, signing (close fastdl first)
 node test/browser-test.js              # the extension and the window in a real Chromium: source pages, the right-click menu, a replaced profile (close fastdl first; needs `npx playwright install chromium`; ~1 min)
+node test/app-test.js                  # the real app on Windows: to the tray and back, its memory, pairing, quitting (first `cd app && npx tauri build --no-bundle`; close fastdl; ~90 s)
 node test/pack-extension-test.js       # the .zip/.crx packer (also checks it against Chrome's own packer, if Chrome is installed)
 node test/test.js                      # tests the original Node.js prototype (fastdl.js)
 ```
