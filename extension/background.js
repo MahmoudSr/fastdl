@@ -4,7 +4,7 @@
 
 importScripts('common.js');
 
-const getSettings = () => chrome.storage.local.get({ enabled: true, cookies: false });
+const getSettings = () => chrome.storage.local.get({ enabled: true, cookies: false, exactPage: false });
 
 async function updateBadge() {
   const { enabled } = await getSettings();
@@ -22,7 +22,32 @@ chrome.runtime.onInstalled.addListener(async ({ reason }) => {
   if (reason === 'install' && !(await getKey())) connect({ quiet: true });
 });
 chrome.runtime.onStartup.addListener(updateBadge);
-chrome.storage.onChanged.addListener((_, area) => { if (area === 'local') updateBadge(); });
+chrome.storage.onChanged.addListener((_, area) => {
+  if (area !== 'local') return;
+  updateBadge();
+  updateKeepAwake();
+});
+
+// ---------- Staying awake ----------
+// Chrome stops this worker after 30 idle seconds and later starts it again from a copy in the
+// browser's profile folder. Some portable setups unpack that folder again each time a browser window
+// is launched, even while the browser is running. Chrome then can't start the worker any more, and
+// downloads hang until the extension is turned off and on. A worker that never stops isn't affected,
+// so while there are downloads to take over, an extension API call resets Chrome's idle timer.
+const KEEP_AWAKE_MS = 20 * 1000;
+let keepAwakeTimer = null;
+
+async function updateKeepAwake() {
+  const { enabled } = await getSettings();
+  const key = await getKey();
+  if (enabled && key) {
+    keepAwakeTimer ??= setInterval(() => chrome.runtime.getPlatformInfo(), KEEP_AWAKE_MS);
+  } else {
+    clearInterval(keepAwakeTimer);
+    keepAwakeTimer = null;
+  }
+}
+updateKeepAwake();
 
 // ---------- One-click pairing ----------
 // The popup asks us to connect. The waiting happens here, not in the popup, because the popup
@@ -77,7 +102,43 @@ async function cookiesFor(url) {
   return list.map(c => `${c.name}=${c.value}`).join('; ');
 }
 
-const send = async (url, referrer) => sendToFastdl({ url, referrer: referrer || null, cookies: await cookiesFor(url) });
+// ---------- Where a download came from (fastdl's "Open source page") ----------
+const parseWeb = url => { try { const u = new URL(url); return /^https?:$/.test(u.protocol) ? u : null; } catch { return null; } };
+
+/** The Referer a browser sends by default when you follow a link on `page` to `url`. */
+function refererFor(page, url) {
+  const from = parseWeb(page), to = parseWeb(url);
+  if (!from || !to || (from.protocol === 'https:' && to.protocol === 'http:')) return null;
+  return from.origin === to.origin ? from.href.split('#')[0] : `${from.origin}/`;
+}
+
+/**
+ * The page a download was started from. Chrome gives us its referrer, which is the full page if the
+ * file is on the same site, but only the site's address if the file is on another server. With
+ * "Remember the exact page" on (an opt-in permission), we look for the tab it came from instead.
+ */
+async function sourcePage(referrer) {
+  const from = parseWeb(referrer);
+  if (from && (from.pathname !== '/' || from.search)) return from.href; // already exact
+  const { exactPage } = await getSettings();
+  if (!exactPage || !await chrome.permissions.contains({ permissions: ['tabs'] })) return from?.href || null;
+  const fits = tab => {
+    const u = !tab?.incognito && parseWeb(tab?.url);
+    return u && (!from || u.origin === from.origin);
+  };
+  const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  if (fits(active)) return active.url;
+  // A link that opens in a new tab: that tab is empty, the page is the tab that opened it.
+  const opener = active?.openerTabId != null && await chrome.tabs.get(active.openerTabId).catch(() => null);
+  if (fits(opener)) return opener.url;
+  if (!from) return null;
+  // You've already moved on to another tab: the tab of that site you used last.
+  const tabs = (await chrome.tabs.query({})).filter(fits).sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0));
+  return tabs[0]?.url || from.href;
+}
+
+const send = async (url, referrer, page) =>
+  sendToFastdl({ url, referrer: referrer || null, page: page || null, cookies: await cookiesFor(url) });
 
 // When a download stays in Chrome, show "!" on the icon and remember why for the popup.
 const REASONS = {
@@ -110,7 +171,8 @@ async function takeOver(item) {
   if (item.byExtensionId === chrome.runtime.id) return false; // our own fallback download
   if (!/^https?:\/\//i.test(url)) { await fellBack('in-browser', url); return false; } // blob:/data: links
   try {
-    await send(url, item.referrer);
+    // Not knowing the page must never stop a download.
+    await send(url, item.referrer, await sourcePage(item.referrer).catch(() => item.referrer));
   } catch (e) {
     // fastdl isn't running, isn't paired, or refused it: Chrome carries on as if we weren't here.
     await fellBack(e.message, url, e.message);
@@ -136,7 +198,8 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId !== 'fastdl-link' || !info.linkUrl) return;
   try {
-    await send(info.linkUrl, tab?.incognito ? null : tab?.url);
+    const page = tab?.incognito ? null : info.pageUrl;
+    await send(info.linkUrl, refererFor(page, info.linkUrl), page);
   } catch (e) {
     await fellBack(e.message, info.linkUrl, e.message);
     chrome.downloads.download({ url: info.linkUrl }); // fall back to Chrome

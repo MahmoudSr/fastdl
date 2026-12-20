@@ -2,7 +2,7 @@
 // Tests the list logic shared by fastdl's windows (app/ui/shared.js): the order of the list,
 // queue places and the status-bar summary.
 // Run: node test/ui-test.js
-const { compareForList, queuePositions, queueText, progressSummary, isInProgress, typeOf, fmtBytes } = require('../app/ui/shared.js');
+const { compareForList, queuePositions, queueText, progressSummary, sourcePage, isInProgress, typeOf, fmtBytes } = require('../app/ui/shared.js');
 
 let failed = 0;
 const check = (name, ok, extra = '') => {
@@ -55,6 +55,12 @@ check('In progress = everything not completed', batch.filter(isInProgress).lengt
 check('status bar summary', progressSummary(batch) === '1 downloading · 96 queued · 1 paused · 1 failed', progressSummary(batch));
 check('summary leaves out zeroes', progressSummary([item(1, 'queued')]) === '1 queued');
 check('summary when idle', progressSummary([item(1, 'completed')]) === 'Nothing downloading');
+
+// "Open source page" in the right-click menu.
+const src = page => sourcePage({ page });
+check('source: a full page', src('https://a.example/x').text === 'Open source page' && src('https://a.example/?p=5').text === 'Open source page');
+check('source: only the site is known', src('https://a.example/').text === 'Open source site' && src('https://a.example/').known);
+check('source: not known', !src(null).known && !src(undefined).known);
 
 // Helpers moved into shared.js still behave.
 check('file types', typeOf('Movie.MKV') === 'video' && typeOf('notes') === 'other');

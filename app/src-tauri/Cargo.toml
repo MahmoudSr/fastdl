@@ -1,6 +1,6 @@
 [package]
 name = "fastdl"
-version = "0.2.2"
+version = "0.2.3"
 description = "Fast multi-connection download manager"
 edition = "2021"
 

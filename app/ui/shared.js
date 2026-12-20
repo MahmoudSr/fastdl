@@ -56,6 +56,17 @@ function progressSummary(items) {
   return parts.filter(([c]) => c).map(([c, w]) => `${c} ${w}`).join(' · ') || 'Nothing downloading';
 }
 
+/**
+ * The "Open source page" menu item. When the file is on another server than the page, the browser
+ * may only tell us the site, not the page: say so instead of promising a page.
+ */
+function sourcePage(it) {
+  let u = null;
+  try { u = new URL(it.page); } catch { /* not known */ }
+  if (!u) return { known: false, text: 'Source page not known' };
+  return { known: true, text: u.pathname === '/' && !u.search && !u.hash ? 'Open source site' : 'Open source page' };
+}
+
 // ---------- Browser-only helpers ----------
 const T = typeof window !== 'undefined' ? window.__TAURI__ : undefined;
 const $ = s => document.querySelector(s);
@@ -74,5 +85,5 @@ function applyTheme(theme) {
 }
 
 if (typeof module !== 'undefined') {
-  module.exports = { typeOf, typeIcon, fmtBytes, isInProgress, compareForList, queuePositions, queueText, progressSummary };
+  module.exports = { typeOf, typeIcon, fmtBytes, isInProgress, compareForList, queuePositions, queueText, progressSummary, sourcePage };
 }

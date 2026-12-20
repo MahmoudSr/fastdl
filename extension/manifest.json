@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "fastdl",
-  "version": "0.2.0",
+  "version": "0.2.3",
   "description": "Send your downloads to the fastdl app for faster multi-connection downloading.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyGgT2FkmMz+3HWKU5iHinhT8Q2HR5jNy1GRYRVE7jg3unrw1QeL8LbqIUezkl+vghXxr1ZWq+TkPZ1gC7R6DPRe4cybMFSa+80r1idyBTNnkENEj2JWnXkxQ4xHFqR9ZQNcE2dc23m6cd6wbPgQ91k/tDAbPpQBN9zF/urPcGEzqbxXe++QDD1Pyss6d6NR5UEWur5dC4/PZoUuVznu6VblE6CXWK3XwakPx1IIZfb8EcWFR90d43GaZ65H5/jynxbZGhny/oOsyH/oJAvsmB7CtxHB4N+ZNkX2Kv2IU/TrbVY0qAHoCGE3JC2stYPWj6wkBkB9n+5FjjIUx1veLUwIDAQAB",
   "permissions": [
@@ -10,7 +10,8 @@
     "storage"
   ],
   "optional_permissions": [
-    "cookies"
+    "cookies",
+    "tabs"
   ],
   "host_permissions": [
     "http://127.0.0.1:17385/*"

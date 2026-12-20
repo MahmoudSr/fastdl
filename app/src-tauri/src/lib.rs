@@ -18,7 +18,7 @@ type Eng<'a> = State<'a, Arc<Engine>>;
 fn get_state(e: Eng) -> StateDto { e.state() }
 
 #[tauri::command]
-fn add_download(e: Eng, url: String) -> Result<ItemDto, String> { e.add(url, vec![], false) }
+fn add_download(e: Eng, url: String) -> Result<ItemDto, String> { e.add(url, vec![], None, false) }
 
 #[tauri::command]
 fn confirm_download(e: Eng, id: u64, name: String, dir: String, start: bool) -> Result<(), String> {
@@ -63,6 +63,12 @@ fn open_file(app: tauri::AppHandle, e: Eng, id: u64) -> Result<(), String> {
 fn show_in_folder(app: tauri::AppHandle, e: Eng, id: u64) -> Result<(), String> {
     let (path, _) = e.file_path(id).ok_or("Not found")?;
     app.opener().reveal_item_in_dir(path).map_err(|e| e.to_string())
+}
+
+/// "Open source page" (`page`) and "Open source link": show it in your default browser.
+#[tauri::command]
+fn open_source(app: tauri::AppHandle, e: Eng, id: u64, page: bool) -> Result<(), String> {
+    app.opener().open_url(e.source(id, page)?, None::<&str>).map_err(|e| e.to_string())
 }
 
 /// Switch between the full window and the small always-on-top mini bar.
@@ -234,7 +240,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_state, add_download, confirm_download, stop_asking, close_confirm, pause, resume, remove, remove_many, clear_completed,
-            set_settings, open_file, show_in_folder, pick_folder, set_mini, extension_info, new_extension_key,
+            set_settings, open_file, show_in_folder, open_source, pick_folder, set_mini, extension_info, new_extension_key,
             answer_pairing, app_info, open_data_folder, hide_to_tray, quit_app, autostart_info, set_autostart
         ])
         .run(tauri::generate_context!())

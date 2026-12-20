@@ -250,6 +250,9 @@ struct AddReq {
     referrer: Option<String>,
     #[serde(default)]
     cookies: Option<String>,
+    /// The page you were on. Extensions before 0.2.3 don't send it; the referrer is the next best thing.
+    #[serde(default)]
+    page: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -362,12 +365,13 @@ async fn route(req: &Request, ctx: &Ctx) -> (u16, String) {
             });
             if !signed { return (401, r#"{"error":"not paired"}"#.into()); }
             let Ok(add) = serde_json::from_slice::<AddReq>(&req.body) else { return (400, BAD_REQUEST.into()) };
+            let page = add.page.or_else(|| add.referrer.clone());
             let mut headers = Vec::new();
             if let Some(c) = add.cookies.filter(|c| !c.is_empty()) { headers.push(("Cookie".to_string(), c)); }
             if let Some(r) = add.referrer.filter(|r| r.starts_with("http://") || r.starts_with("https://")) {
                 headers.push(("Referer".to_string(), r));
             }
-            match ctx.engine.add(add.url, headers, true) {
+            match ctx.engine.add(add.url, headers, page.as_deref(), true) {
                 Ok(item) => { (ctx.on_add)(item.waits_for_answer()); (200, r#"{"ok":true}"#.into()) }
                 Err(e) => (400, serde_json::json!({ "error": e }).to_string()),
             }

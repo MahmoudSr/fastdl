@@ -227,6 +227,62 @@ $('#sel-all').addEventListener('click', () => setSelection(visibleIds()));
 $('#sel-clear').addEventListener('click', () => setSelection([]));
 $('#sel-remove').addEventListener('click', () => confirmRemove([...selected]));
 
+// ---------- Right-click a download: where it came from ----------
+const rowMenu = $('#row-menu');
+const menuItem = name => rowMenu.querySelector(`[data-menu="${name}"]`);
+let menuId = null; // the download the menu is about
+
+function openRowMenu(id, x, y) {
+  const it = items.get(id);
+  if (!it) return;
+  menuId = id;
+  if (!selected.has(id)) { setSelection([id]); anchor = id; }
+  const page = sourcePage(it);
+  menuItem('open-page').textContent = page.text;
+  menuItem('open-page').title = it.page || '';
+  menuItem('open-link').title = it.url;
+  menuItem('open-page').disabled = menuItem('copy-page').disabled = !page.known;
+  rowMenu.showPopover();
+  // Keep it inside the window.
+  rowMenu.style.left = `${Math.max(4, Math.min(x, innerWidth - rowMenu.offsetWidth - 4))}px`;
+  rowMenu.style.top = `${Math.max(4, Math.min(y, innerHeight - rowMenu.offsetHeight - 4))}px`;
+  rowMenu.querySelector('button:enabled').focus();
+}
+
+// Also fires for the menu key and Shift+F10 on a focused row button.
+list.addEventListener('contextmenu', e => {
+  const row = e.target.closest('.item');
+  if (!row) return;
+  e.preventDefault();
+  openRowMenu(Number(row.dataset.id), e.clientX, e.clientY);
+});
+rowMenu.addEventListener('contextmenu', e => e.preventDefault()); // no browser menu on top of ours
+list.addEventListener('scroll', () => rowMenu.hidePopover());
+
+rowMenu.addEventListener('click', async e => {
+  const act = e.target.closest('[data-menu]')?.dataset.menu;
+  const it = items.get(menuId);
+  if (!act) return;
+  rowMenu.hidePopover();
+  if (!it) return;
+  const page = act.endsWith('page');
+  try {
+    if (act.startsWith('open')) { await api.invoke('open_source', { id: it.id, page }); return; }
+    await navigator.clipboard.writeText(page ? it.page : it.url);
+    toast(page ? 'Page address copied' : 'Link address copied');
+  } catch (err) { toast(String(err)); }
+});
+
+rowMenu.addEventListener('keydown', e => {
+  e.stopPropagation(); // Del, Esc and Ctrl+A belong to the menu now, not to the list
+  if (e.key === 'Tab') { e.preventDefault(); rowMenu.hidePopover(); return; }
+  const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+  if (!step) return;
+  e.preventDefault();
+  const buttons = [...rowMenu.querySelectorAll('button:enabled')];
+  buttons[(buttons.indexOf(document.activeElement) + step + buttons.length) % buttons.length].focus();
+});
+
 // ---------- Removing (one row's X, or the selection) ----------
 let pendingRemove = [];
 
@@ -547,6 +603,7 @@ api.listen('removed', ids => {
     rows.get(id)?.remove();
     rows.delete(id);
     selected.delete(id);
+    if (id === menuId) rowMenu.hidePopover();
   }
   renderList();
   renderStatusBar();
@@ -588,7 +645,9 @@ function mockBackend() {
   for (const [url, size, f, status] of seed) {
     const id = next++;
     st.items.push({ id, url, name: url.split('/').pop(), dir: st.settings.dir, size, resumable: true, status, done: Math.round(size * f),
-      error: status === 'failed' ? 'Server replied HTTP 403 to a range request' : null, added: now - id * 60000, finished: status === 'completed' ? now - id * 50000 : null });
+      error: status === 'failed' ? 'Server replied HTTP 403 to a range request' : null, added: now - id * 60000, finished: status === 'completed' ? now - id * 50000 : null,
+      // One with a full page, one where only the site is known, the rest unknown.
+      page: id === 8 ? 'https://example.com/datasets/weather?year=2026' : id === 3 ? 'https://nodejs.org/' : null });
   }
   const find = id => st.items.find(i => i.id === id);
   // Open the page with ?pair to preview the "Allow this browser?" window.
@@ -631,6 +690,7 @@ function mockBackend() {
     new_extension_key: () => '91c0-4be7-2d38-f6a1-0c95-e27b-58d4-a3f1',
     open_file: () => toast('Would open the file'),
     show_in_folder: () => toast('Would open the folder'),
+    open_source: ({ id, page }) => toast(`Would open ${page ? find(id).page : find(id).url}`),
     pick_folder: () => null,
   };
   return {

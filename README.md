@@ -13,6 +13,7 @@ fastdl splits each file into pieces and downloads them over several connections 
 - **Browser extension** for Chrome, Edge, Brave and Opera. Click a download in your browser and a small **New download** window asks where to save it, while fastdl itself stays in the background. Tick **Don't ask again** (or turn off **Ask before starting downloads** in Settings) and downloads start silently, with no window at all. If fastdl isn't running, the browser downloads normally.
 - **See what's next.** **In progress** lists everything that isn't finished: what's downloading now, then the queue in the order it will start ("Queued · next", "#2"…), then paused downloads, then failed ones with their Retry button. A download leaves the list only when it completes. **All** shows them the same way, above your finished downloads.
 - **Rides out a bad network.** When Wi-Fi drops or the router restarts, downloads show **Reconnecting…** and carry on by themselves once the network is back, for up to 5 minutes, and then return to full speed.
+- **Find your way back.** Right-click a download to open the web page it came from, or its link, or to copy either one. That still works days later, after a failed download, or with the browser long closed. (See [which page fastdl remembers](#which-page-fastdl-remembers).)
 - **Mini view.** A small always-on-top bar with your active downloads (`Ctrl+M`).
 - **Clean up in one go.** Select downloads with click, `Ctrl`+click or `Shift`+click, or press `Ctrl+A` for all of them, then `Del` to remove them. Double-click a finished download to open it.
 - **No double windows.** When fastdl takes a download, the browser's own "Save as" window never appears, even in browsers that ask where to save every file.
@@ -62,11 +63,27 @@ Both the `.crx` and the unpacked extension have the same fixed extension ID, so 
 
 **Upgrading from 0.1.x:** the extension got a new, permanent ID in 0.2.0. Remove the old fastdl extension from `chrome://extensions`, install the new one, and click **Connect** once. Update the app too: fastdl 0.2.0 only accepts the new extension.
 
+## Which page fastdl remembers
+
+**Open source page** opens the page you clicked the download on. How exact it is depends on what the browser tells the extension:
+
+| The download | What opens |
+|---|---|
+| File on the same site as the page | The exact page |
+| Right-click → **Download with fastdl** | The exact page |
+| File on another server (common on big sites) | Only the site's home page (the menu then says **Open source site**), unless you turn on **Remember the exact page** in the extension |
+| Page that hides itself from the file's server | Not known, unless **Remember the exact page** is on |
+| Link pasted into fastdl, or downloads added before 0.2.3 | Not known |
+
+**Remember the exact page** is off by default, because the browser has to allow the extension to see the addresses of your tabs. The extension looks only when a download starts, never at private windows, and sends the address only to fastdl on your PC.
+
+**Open** uses your default browser. If you use another one (a portable browser, for example), choose **Copy page address** and paste it there.
+
 ## Where fastdl keeps your settings
 
 fastdl shows the folder in **Settings → Settings are saved in**, with a button to open it. It holds:
 
-- `downloads.json`: your settings and the download list
+- `downloads.json`: your settings and the download list, with the link and source page of each download (removing a download from the list removes them too)
 - `extension-key.txt`: the key the browser extension uses
 
 Installed on Windows, that's `%APPDATA%\com.fastdl.desktop`, and the window's browser data (WebView2) is in `%LOCALAPPDATA%\com.fastdl.desktop`. The `HKEY_CURRENT_USER\Software\fastdl` registry key only records where the installer put fastdl (it's used for updates and uninstalling). fastdl doesn't keep settings in the registry. The only registry value it ever writes is the one Windows uses for **Start fastdl when I sign in** (`HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`), and only while that's switched on.
@@ -101,6 +118,8 @@ The WebView2 folder holds only what fastdl's window needs, a few MB. fastdl turn
 
 **Your data**
 - By default the extension has **no access to the websites you visit**. Sending login cookies (for downloads that need you to be signed in) is an opt-in switch, and Chrome asks you to grant that permission first. Cookies are kept in memory only, never written to disk, and are dropped when the download finishes.
+- **Remember the exact page** is an opt-in switch too, with its own permission. See [which page fastdl remembers](#which-page-fastdl-remembers).
+- While it is switched on and connected, the extension stays awake (about 20 MB of memory). Otherwise some portable browsers, which unpack their profile again for every new window, can no longer wake it, and downloads do nothing.
 
 The Windows and Mac releases are built by GitHub Actions from this repository's code (see `.github/workflows/release.yml`).
 
@@ -123,9 +142,10 @@ The UI in `app/ui/` is plain HTML, CSS and JS with no framework. Opening `app/ui
 
 ```sh
 cd app/src-tauri && cargo test --lib   # unit tests: engine, extension endpoint and pairing, portable mode, profile clean-up
-node test/ui-test.js                   # the list order, queue places and status bar of the UI
+node test/ui-test.js                   # the list order, queue places, status bar and source menu of the UI
 node test/engine-test.js               # builds the Rust engine and tests it against a throttled, flaky local server (network outages, busy servers; ~4 min)
 node test/extension-test.js            # the extension's code against the app's real endpoint: pairing, signing (close fastdl first)
+node test/browser-test.js              # the extension and the window in a real Chromium: source pages, the right-click menu, a replaced profile (close fastdl first; needs `npx playwright install chromium`; ~1 min)
 node test/pack-extension-test.js       # the .zip/.crx packer (also checks it against Chrome's own packer, if Chrome is installed)
 node test/test.js                      # tests the original Node.js prototype (fastdl.js)
 ```

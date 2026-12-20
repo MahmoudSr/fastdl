@@ -12,6 +12,7 @@
   --track: #e2eaea;
   --warn: #c2410c;
   --danger: #dc2626;
+  --on-danger: #ffffff;
   --ok: #15803d;
   --ring: #0d9488;
   --shadow: 0 1px 2px rgba(15, 30, 29, .06), 0 8px 24px rgba(15, 30, 29, .08);
@@ -32,6 +33,7 @@
     --track: #213032;
     --warn: #fb923c;
     --danger: #f87171;
+    --on-danger: #450a0a;
     --ok: #4ade80;
     --ring: #2dd4bf;
     --shadow: 0 1px 2px rgba(0, 0, 0, .4), 0 12px 32px rgba(0, 0, 0, .45);
@@ -52,6 +54,7 @@
   --track: #213032;
   --warn: #fb923c;
   --danger: #f87171;
+  --on-danger: #450a0a;
   --ok: #4ade80;
   --ring: #2dd4bf;
   --shadow: 0 1px 2px rgba(0, 0, 0, .4), 0 12px 32px rgba(0, 0, 0, .45);
@@ -106,7 +109,7 @@ button { cursor: pointer; }
 .btn.primary:hover { background: var(--primary-hover); border-color: var(--primary-hover); }
 .btn.ghost { border-color: transparent; background: none; color: var(--muted); }
 .btn.ghost:hover { background: var(--surface-2); color: var(--text); }
-.btn.danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+.btn.danger { background: var(--danger); border-color: var(--danger); color: var(--on-danger); }
 
 .toolbar { display: flex; align-items: center; gap: 12px; padding: 18px 20px 10px; }
 .toolbar h1 { font: 600 18px/1.2 "Segoe UI Variable Display", "Segoe UI", sans-serif; letter-spacing: -.01em; margin-right: auto; }
@@ -200,6 +203,13 @@ dialog h2 { font: 600 17px/1.2 "Segoe UI Variable Display", "Segoe UI", sans-ser
 
 .toast { position: fixed; left: 50%; bottom: 52px; transform: translate(-50%, 12px); padding: 10px 16px; border-radius: 10px; background: var(--text); color: var(--bg); font-weight: 500; opacity: 0; pointer-events: none; transition: opacity .2s, transform .2s; max-width: calc(100vw - 32px); }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+/* Right-click menu of a download */
+.menu { position: fixed; inset: auto; min-width: 210px; padding: 5px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
+.menu button { display: block; width: 100%; height: 34px; padding: 0 12px; border: 0; border-radius: 6px; background: none; text-align: left; }
+.menu button:hover:not(:disabled), .menu button:focus-visible { background: var(--surface-2); }
+.menu button:disabled { color: var(--muted); cursor: default; }
+.menu hr { margin: 5px 8px; border: 0; border-top: 1px solid var(--border); }
 
 /* Mini view: small always-on-top bar */
 body.mini-mode { background: var(--surface); }

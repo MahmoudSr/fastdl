@@ -37,6 +37,48 @@ function loadCommon(brands) {
   return { ...api, store };
 }
 
+/**
+ * Run background.js with fake extension APIs, and report which timers it keeps running.
+ * `tabs`: the open tabs, or null if the "tabs" permission wasn't granted.
+ */
+async function loadBackground(stored, tabs = null) {
+  const store = { ...stored };
+  const timers = new Map();
+  const onChanged = [];
+  let apiCalls = 0;
+  const event = { addListener() {} };
+  const chrome = {
+    storage: {
+      local: {
+        get: async q => (typeof q === 'string' ? { [q]: store[q] } : { ...q, ...store }),
+        set: async v => { Object.assign(store, v); for (const f of onChanged) f({}, 'local'); },
+      },
+      onChanged: { addListener: f => onChanged.push(f) },
+    },
+    action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+    runtime: { onInstalled: event, onStartup: event, onMessage: event, getPlatformInfo: () => { apiCalls++; } },
+    downloads: { onDeterminingFilename: event },
+    contextMenus: { onClicked: event },
+    permissions: { contains: async () => Boolean(tabs) },
+    tabs: {
+      query: async q => (q.active ? tabs.filter(t => t.active) : tabs),
+      get: async id => { const t = tabs.find(x => x.id === id); if (!t) throw new Error('no such tab'); return t; },
+    },
+  };
+  const dir = path.join(__dirname, '..', 'extension');
+  const ctx = vm.createContext({
+    chrome, crypto, TextEncoder, AbortSignal, URL,
+    setInterval: (fn, ms) => { const id = timers.size + 1; timers.set(id, { fn, ms }); return id; },
+    clearInterval: id => timers.delete(id),
+    importScripts: f => vm.runInContext(fs.readFileSync(path.join(dir, f), 'utf8'), ctx),
+  });
+  vm.runInContext(fs.readFileSync(path.join(dir, 'background.js'), 'utf8'), ctx);
+  const settle = () => new Promise(r => setTimeout(r, 20));
+  await settle();
+  const { refererFor, sourcePage } = vm.runInContext('({ refererFor, sourcePage })', ctx);
+  return { refererFor, sourcePage, timers, set: async v => { await chrome.storage.local.set(v); await settle(); }, apiCalls: () => apiCalls };
+}
+
 (async () => {
   // ---------- Unit ----------
   const ext = loadCommon([{ brand: 'Not)A;Brand', version: '99' }, { brand: 'Chromium', version: '142' }]);
@@ -49,6 +91,41 @@ function loadCommon(brands) {
   check('browser name: unknown', loadCommon([]).browserName() === 'Browser');
   check('pasted key is cleaned', ext.cleanKey('3F9A-07c2-b1d4-8e60-5a2f-c913-7d08-e4b6 ') === '3f9a07c2b1d48e605a2fc9137d08e4b6');
   check('short key is rejected', ext.cleanKey('3f9a-07c2') === null);
+
+  // The worker stays awake only while it has downloads to take over (see background.js).
+  const bg = await loadBackground({});
+  check('not paired: the worker may sleep', bg.timers.size === 0);
+  await bg.set({ key: '0'.repeat(32) });
+  const [timer] = bg.timers.values();
+  check('paired: stays awake, inside Chrome\'s 30 s idle limit', bg.timers.size === 1 && timer.ms < 30000);
+  timer?.fn();
+  check('...by calling an extension API', bg.apiCalls() === 1);
+  await bg.set({ cookies: true });
+  check('other changes don\'t add a second timer', bg.timers.size === 1);
+  await bg.set({ enabled: false });
+  check('switched off: the worker may sleep again', bg.timers.size === 0);
+  check('paired before this start: stays awake', (await loadBackground({ key: '0'.repeat(32) })).timers.size === 1);
+
+  // Where a download came from.
+  const ref = bg.refererFor;
+  check('referer: full page on the same site, without #part', ref('https://a.example/p?x=1#y', 'https://a.example/f') === 'https://a.example/p?x=1');
+  check('referer: only the site for another server', ref('https://a.example/p?x=1', 'https://b.example/f') === 'https://a.example/');
+  check('referer: nothing from https to http, or from a non-web page', ref('https://a.example/p', 'http://a.example/f') === null
+    && ref('file:///C:/x.html', 'https://a.example/f') === null && ref(undefined, 'https://a.example/f') === null);
+  const site = 'https://a.example/';
+  const tab = (id, url, more) => ({ id, url, active: false, ...more });
+  const page = async (referrer, tabs, exactPage = true) => (await loadBackground({ exactPage }, tabs)).sourcePage(referrer);
+  const here = tab(1, 'https://a.example/post/5', { active: true });
+  check('page: switch off = the site, tabs are not looked at', await page(site, [here], false) === site);
+  check('page: permission taken away = the site', await page(site, null) === site);
+  check('page: on = the tab you clicked in', await page(site, [here]) === here.url);
+  check('page: an exact referrer is trusted over the tab', await page('https://a.example/post/4', [here]) === 'https://a.example/post/4');
+  check('page: never a tab of a different site', await page(site, [tab(1, 'https://bank.example/account', { active: true })]) === site);
+  check('page: never a private tab', await page(site, [{ ...here, incognito: true }]) === site);
+  check('page: the last used tab of that site', await page(site, [tab(1, 'https://b.example/', { active: true }),
+    tab(2, 'https://a.example/old', { lastAccessed: 1 }), tab(3, 'https://a.example/new', { lastAccessed: 2 })]) === 'https://a.example/new');
+  check('page: a new empty tab = the page that opened it', await page('', [tab(1, 'about:blank', { active: true, openerTabId: 2 }), tab(2, here.url)]) === here.url);
+  check('page: its opener is already closed = not known', await page('', [tab(1, 'about:blank', { active: true, openerTabId: 9 })]) === null);
 
   // ---------- End to end against the real endpoint ----------
   check('says not-running when fastdl is closed', await rejects(ext.requestPairing('0'.repeat(32)), 'not-running'));

@@ -1,7 +1,11 @@
 'use strict';
 
 const $ = id => document.getElementById(id);
-const COOKIE_PERMS = { permissions: ['cookies'], origins: ['<all_urls>'] };
+// Opt-in switches, and the permission each one needs.
+const OPT_IN = {
+  cookies: { permissions: ['cookies'], origins: ['<all_urls>'] },
+  exactPage: { permissions: ['tabs'] },
+};
 // Results of a pairing attempt are shown for this long, then the popup starts fresh.
 const PAIR_RESULT_TTL_MS = 5 * 60 * 1000;
 
@@ -78,9 +82,9 @@ async function showLastFallback() {
 
 (async () => {
   showLastFallback();
-  const s = await chrome.storage.local.get({ enabled: true, cookies: false });
+  const s = await chrome.storage.local.get({ enabled: true, cookies: false, exactPage: false });
   $('enabled').checked = s.enabled;
-  $('cookies').checked = s.cookies && await chrome.permissions.contains(COOKIE_PERMS);
+  for (const [id, perms] of Object.entries(OPT_IN)) $(id).checked = s[id] && await chrome.permissions.contains(perms);
   // A pairing that's still waiting: make sure the background is still working on it.
   if ((await getPairing())?.state === 'waiting') askBackgroundToConnect();
   render();
@@ -130,14 +134,16 @@ $('unpair').addEventListener('click', async () => {
 
 $('enabled').addEventListener('change', e => chrome.storage.local.set({ enabled: e.target.checked }));
 
-$('cookies').addEventListener('change', async e => {
-  if (e.target.checked) {
-    // Chrome shows its own permission prompt; nothing is granted unless you accept.
-    const ok = await chrome.permissions.request(COOKIE_PERMS);
-    e.target.checked = ok;
-    await chrome.storage.local.set({ cookies: ok });
-  } else {
-    await chrome.storage.local.set({ cookies: false });
-    await chrome.permissions.remove(COOKIE_PERMS);
-  }
-});
+for (const [id, perms] of Object.entries(OPT_IN)) {
+  $(id).addEventListener('change', async e => {
+    if (e.target.checked) {
+      // Chrome shows its own permission prompt; nothing is granted unless you accept.
+      const ok = await chrome.permissions.request(perms);
+      e.target.checked = ok;
+      await chrome.storage.local.set({ [id]: ok });
+    } else {
+      await chrome.storage.local.set({ [id]: false });
+      await chrome.permissions.remove(perms);
+    }
+  });
+}

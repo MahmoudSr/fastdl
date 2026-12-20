@@ -93,6 +93,23 @@ struct Record {
     /// changed on the server is never stitched together with the old one.
     #[serde(default)]
     validator: Option<String>,
+    /// The web page the download came from, for "Open source page". None if it isn't known
+    /// (a pasted link, or a download added before fastdl remembered this).
+    #[serde(default)]
+    page: Option<String>,
+}
+
+/// Longest page address worth keeping. Anything longer isn't a page you could go back to.
+const MAX_PAGE_LEN: usize = 4096;
+
+/// A page address that is safe to keep and to open later: http(s) only, without a login in it.
+fn web_page(page: &str) -> Option<String> {
+    if page.len() > MAX_PAGE_LEN { return None; }
+    let mut u = reqwest::Url::parse(page.trim()).ok()?;
+    if !matches!(u.scheme(), "http" | "https") { return None; }
+    u.set_username("").ok()?;
+    u.set_password(None).ok()?;
+    Some(u.into())
 }
 
 /// Build request headers, skipping any value that isn't a valid header.
@@ -121,6 +138,7 @@ pub struct ItemDto {
     error: Option<String>,
     added: u64,
     finished: Option<u64>,
+    page: Option<String>,
 }
 
 impl ItemDto {
@@ -238,7 +256,7 @@ fn dto(r: &Record) -> ItemDto {
     ItemDto {
         id: r.id, url: r.url.clone(), name: r.name.clone(), dir: r.dir.clone(), size: r.size,
         resumable: r.resumable, probed: r.probed, status: r.status, done: r.done, error: r.error.clone(),
-        added: r.added, finished: r.finished,
+        added: r.added, finished: r.finished, page: r.page.clone(),
     }
 }
 
@@ -506,8 +524,9 @@ impl Engine {
         StateDto { items: inner.items.iter().map(|it| dto(&it.rec)).collect(), settings: inner.settings.clone() }
     }
 
+    /// `page`: the web page it came from, if known.
     /// `ask`: wait for the user to confirm (downloads sent from the browser).
-    pub fn add(self: &Arc<Self>, url: String, headers: Vec<(String, String)>, ask: bool) -> Result<ItemDto, String> {
+    pub fn add(self: &Arc<Self>, url: String, headers: Vec<(String, String)>, page: Option<&str>, ask: bool) -> Result<ItemDto, String> {
         let url = url.trim().to_string();
         let parsed = reqwest::Url::parse(&url).map_err(|_| "That doesn't look like a valid link".to_string())?;
         if !matches!(parsed.scheme(), "http" | "https") { return Err("Only http:// and https:// links are supported".into()); }
@@ -521,6 +540,7 @@ impl Engine {
                 id, url: url.clone(), name: name_from_url(&url), dir: inner.settings.dir.clone(), size: None,
                 resumable: false, probed: false, status: if pending { Status::Pending } else { Status::Queued },
                 done: 0, segs: vec![], error: None, added: now_ms(), finished: None, headers, custom_name: false, validator: None,
+                page: page.and_then(web_page),
             };
             let d = dto(&rec);
             // Tell every window right away. Otherwise a queued download from the browser only
@@ -677,6 +697,13 @@ impl Engine {
     /// Some download sent from the browser is still waiting for an answer.
     pub fn has_pending(&self) -> bool {
         self.inner.lock().unwrap().items.iter().any(|i| i.rec.status == Status::Pending)
+    }
+
+    /// Where a download came from: its web page, or the link of the file itself.
+    pub fn source(&self, id: u64, page: bool) -> Result<String, String> {
+        let inner = self.inner.lock().unwrap();
+        let rec = &inner.items.iter().find(|i| i.rec.id == id).ok_or("This download is no longer in the list")?.rec;
+        if page { rec.page.clone().ok_or_else(|| "The page of this download isn't known".into()) } else { Ok(rec.url.clone()) }
     }
 
     pub fn file_path(&self, id: u64) -> Option<(PathBuf, bool)> {
@@ -1208,7 +1235,7 @@ mod tests {
         engine.set_settings(s);
         // Pending downloads (waiting for confirmation) never start, so nothing touches the network.
         let ids: Vec<u64> = (0..4).map(|n| {
-            let dto = engine.add(format!("http://127.0.0.1:9/file{n}.bin"), vec![], true).unwrap();
+            let dto = engine.add(format!("http://127.0.0.1:9/file{n}.bin"), vec![], None, true).unwrap();
             serde_json::to_value(dto).unwrap()["id"].as_u64().unwrap()
         }).collect();
 
@@ -1249,17 +1276,17 @@ mod tests {
         let mut s = engine.settings();
         s.ask_before_download = true;
         engine.set_settings(s.clone());
-        let asked = engine.add("http://127.0.0.1:9/a.bin".into(), vec![], true).unwrap();
+        let asked = engine.add("http://127.0.0.1:9/a.bin".into(), vec![], None, true).unwrap();
         assert!(asked.waits_for_answer(), "the New download window must show");
         assert!(engine.has_pending());
 
         // Downloads added in fastdl itself never wait, whatever the setting.
-        let own = engine.add("http://127.0.0.1:9/b.bin".into(), vec![], false).unwrap();
+        let own = engine.add("http://127.0.0.1:9/b.bin".into(), vec![], None, false).unwrap();
         assert!(!own.waits_for_answer());
 
         s.ask_before_download = false;
         engine.set_settings(s);
-        let quiet = engine.add("http://127.0.0.1:9/c.bin".into(), vec![], true).unwrap();
+        let quiet = engine.add("http://127.0.0.1:9/c.bin".into(), vec![], None, true).unwrap();
         assert!(!quiet.waits_for_answer(), "no window at all: it just starts");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1273,10 +1300,10 @@ mod tests {
         s.max_active = 1;
         s.ask_before_download = false;
         engine.set_settings(s.clone());
-        let ids: Vec<u64> = (0..3).map(|n| engine.add(format!("http://127.0.0.1:9/q{n}.bin"), vec![], true).unwrap().id).collect();
+        let ids: Vec<u64> = (0..3).map(|n| engine.add(format!("http://127.0.0.1:9/q{n}.bin"), vec![], None, true).unwrap().id).collect();
         s.ask_before_download = true;
         engine.set_settings(s);
-        let waiting = engine.add("http://127.0.0.1:9/w.bin".into(), vec![], true).unwrap().id;
+        let waiting = engine.add("http://127.0.0.1:9/w.bin".into(), vec![], None, true).unwrap().id;
 
         let events = events.lock().unwrap();
         let first_status = |id: u64| events.iter().find(|(n, v)| n == "item" && v["id"] == id).map(|(_, v)| v["status"].clone());
@@ -1296,7 +1323,7 @@ mod tests {
         s.ask_before_download = true;
         s.max_active = 1;
         engine.set_settings(s);
-        let ids: Vec<u64> = (0..3).map(|n| engine.add(format!("http://127.0.0.1:9/f{n}.bin"), vec![], true).unwrap().id).collect();
+        let ids: Vec<u64> = (0..3).map(|n| engine.add(format!("http://127.0.0.1:9/f{n}.bin"), vec![], None, true).unwrap().id).collect();
         events.lock().unwrap().clear();
 
         engine.stop_asking();
@@ -1320,8 +1347,8 @@ mod tests {
         let mut s = engine.settings();
         s.ask_before_download = true;
         engine.set_settings(s);
-        let a = engine.add("http://127.0.0.1:9/a.bin".into(), vec![], true).unwrap().id;
-        let b = engine.add("http://127.0.0.1:9/b.bin".into(), vec![], true).unwrap().id;
+        let a = engine.add("http://127.0.0.1:9/a.bin".into(), vec![], None, true).unwrap().id;
+        let b = engine.add("http://127.0.0.1:9/b.bin".into(), vec![], None, true).unwrap().id;
         engine.confirm(a, "a.bin".into(), dir.to_string_lossy().into_owned(), false).unwrap();
         assert!(engine.has_pending(), "b still waits, so the window must stay open");
         engine.remove(b, false);
@@ -1384,5 +1411,46 @@ mod tests {
         assert_eq!(content_range(&h), None);
         h.insert("content-range", "garbage".parse().unwrap());
         assert_eq!(content_range(&h), None);
+    }
+
+    #[test]
+    fn only_real_web_pages_are_remembered() {
+        assert_eq!(web_page("https://a.example/g?id=7#pic").as_deref(), Some("https://a.example/g?id=7#pic"), "kept exactly");
+        assert_eq!(web_page("https://me:secret@a.example/x").as_deref(), Some("https://a.example/x"), "never a password");
+        for bad in ["", "about:blank", "file:///C:/Windows/notepad.exe", "javascript:alert(1)", "ms-settings:", "\\\\server\\share", "C:\\x.exe", "chrome://settings"] {
+            assert_eq!(web_page(bad), None, "{bad}");
+        }
+        assert_eq!(web_page(&format!("https://a.example/{}", "x".repeat(MAX_PAGE_LEN))), None);
+    }
+
+    #[test]
+    fn the_source_survives_a_restart_and_old_lists_still_load() {
+        let (engine, _, dir) = test_engine("source");
+        let mut s = engine.settings();
+        s.ask_before_download = true; // nothing starts
+        engine.set_settings(s);
+        engine.add("http://127.0.0.1:9/a.bin?t=1".into(), vec![("Cookie".into(), "secret=1".into())], Some("https://a.example/page"), true).unwrap();
+        engine.add("http://127.0.0.1:9/b.bin".into(), vec![], None, true).unwrap();
+        let state = dir.join("state");
+        let file = state.join("downloads.json");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("secret"), "cookies never reach the disk");
+
+        let ids = |e: &Engine| e.inner.lock().unwrap().items.iter().map(|i| i.rec.id).collect::<Vec<_>>();
+        let again = Engine::new(Box::new(|_, _| {}), state.clone(), dir.to_string_lossy().into_owned());
+        let id = ids(&again);
+        assert_eq!(again.source(id[0], true).unwrap(), "https://a.example/page");
+        assert_eq!(again.source(id[0], false).unwrap(), "http://127.0.0.1:9/a.bin?t=1");
+        assert!(again.source(id[1], true).is_err(), "no page for a pasted link");
+        assert!(again.source(999, false).is_err(), "removed meanwhile");
+
+        // A list saved by 0.2.2 has no "page" at all: every download must still be there.
+        let mut old: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for it in old["items"].as_array_mut().unwrap() { it.as_object_mut().unwrap().remove("page"); }
+        std::fs::write(&file, old.to_string()).unwrap();
+        let upgraded = Engine::new(Box::new(|_, _| {}), state, dir.to_string_lossy().into_owned());
+        assert_eq!(ids(&upgraded).len(), 2, "nothing lost when upgrading");
+        assert!(upgraded.source(id[0], true).is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

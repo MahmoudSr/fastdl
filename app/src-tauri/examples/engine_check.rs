@@ -25,7 +25,7 @@ fn main() {
     engine.set_settings(s);
 
     let t0 = Instant::now();
-    let id = engine.add(url, vec![], false).unwrap_or_else(|e| { println!("FAILED {e}"); std::process::exit(1) });
+    let id = engine.add(url, vec![], None, false).unwrap_or_else(|e| { println!("FAILED {e}"); std::process::exit(1) });
     let id = serde_json::to_value(id).unwrap()["id"].as_u64().unwrap();
     let mut paused_once = false;
     loop {
